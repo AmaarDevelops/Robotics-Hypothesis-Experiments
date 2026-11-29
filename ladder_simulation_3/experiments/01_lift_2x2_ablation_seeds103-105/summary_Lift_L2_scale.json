@@ -1,0 +1,40 @@
+{
+ "condition": "scale",
+ "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+ "task": "Lift",
+ "level": "L2",
+ "episodes": 3,
+ "success": "3/3",
+ "chunks_per_episode": [
+  3,
+  4,
+  3
+ ],
+ "steps": [
+  54,
+  43,
+  50
+ ],
+ "grasp_attempts": [
+  1,
+  1,
+  1
+ ],
+ "table_contact_steps": [
+  2,
+  6,
+  0
+ ],
+ "cube_pushed_m": [
+  0.007,
+  0.008,
+  0.003
+ ],
+ "invalid_replies": [
+  0,
+  0,
+  0
+ ],
+ "median_latency_s": 16.5,
+ "requests_used": 12
+}

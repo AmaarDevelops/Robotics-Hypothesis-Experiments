@@ -1,0 +1,39 @@
+{
+ "condition": "protocol+selfcal+drop",
+ "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+ "task": "Lift",
+ "level": "L2",
+ "episodes": 2,
+ "success": "2/2",
+ "chunks_per_episode": [
+  9,
+  11
+ ],
+ "steps": [
+  95,
+  112
+ ],
+ "grasp_attempts": [
+  2,
+  2
+ ],
+ "table_contact_steps": [
+  2,
+  2
+ ],
+ "cube_pushed_m": [
+  0.025,
+  0.079
+ ],
+ "invalid_replies": [
+  0,
+  0
+ ],
+ "median_latency_s": 17.0,
+ "requests_used": 55,
+ "self_calibration": {
+  "estimates_scored": 12,
+  "median_abs_rel_error": 0.073,
+  "estimates_missing": 0
+ }
+}
