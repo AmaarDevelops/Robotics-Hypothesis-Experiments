@@ -29,6 +29,12 @@ def n_table_contacts(env):
         if (rob[0] and tab[1]) or (rob[1] and tab[0]): k += 1
     return k
 def yaw(q): x, y, z, w = q; return math.degrees(math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
+def rpy_deg(q):
+    x, y, z, w = q
+    r = math.degrees(math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)))
+    p = math.degrees(math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x)))))
+    yw = math.degrees(math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
+    return r, p, yw
 class Ep:
     """one deterministic replayed episode"""
     def __init__(self, env, seed, chunks, task="Lift", disturb=None):
@@ -36,27 +42,53 @@ class Ep:
         m = env.sim.model                       # SURPRISES: the model is never told about these. Restore originals first (the simulator object is shared between episodes).
         if not hasattr(env, "_orig"): env._orig = (m.geom_friction.copy(), m.body_mass.copy())
         m.geom_friction[:] = env._orig[0]; m.body_mass[:] = env._orig[1]
-        grasped = env.cube if task == "Lift" else env.cubeA
-        if self.disturb.get("friction"):
-            f = float(self.disturb["friction"])
-            for i in range(m.ngeom):
-                n = m.geom_id2name(i) or ""
-                if ("finger" in n and "pad_collision" in n) or n.startswith("cube") or n.startswith("cubeA"): m.geom_friction[i, 0] = env._orig[0][i, 0] * f
-        if self.disturb.get("mass"): m.body_mass[m.body_name2id(grasped.root_body)] = env._orig[1][m.body_name2id(grasped.root_body)] * float(self.disturb["mass"])
-        def place(cube, x, y, th):
-            z0 = float(env.table_offset[2] + cube.size[2]) + 0.0005
-            env.sim.data.set_joint_qpos(cube.joints[0], np.concatenate([[x, y, z0], [math.cos(th / 2), 0, 0, math.sin(th / 2)]]))
-        if task == "Stack":                     # OUR seeded randomisation: two cubes at least 11 cm apart, random yaws
-            while True:
-                ax, ay, bx, by = [rng.uniform(-XY_RANGE, XY_RANGE) for _ in range(4)]
-                if math.hypot(ax - bx, ay - by) > 0.11: break
-            place(env.cubeA, ax, ay, rng.uniform(0, 2 * math.pi)); place(env.cubeB, bx, by, rng.uniform(0, 2 * math.pi))
-        else:
-            th = rng.uniform(0, 2 * math.pi); x = rng.uniform(-XY_RANGE, XY_RANGE); y = rng.uniform(-XY_RANGE, XY_RANGE); place(env.cube, x, y, th)
-        env.sim.forward(); self.obs = env._get_observations(force_update=True)
-        self.key = "cube_pos" if task == "Lift" else "cubeA_pos"; self.start = self.obs[self.key].copy()
+
+        if task in ("Lift", "Stack"):
+            grasped = env.cube if task == "Lift" else env.cubeA
+            if self.disturb.get("friction"):
+                f = float(self.disturb["friction"])
+                for i in range(m.ngeom):
+                    n = m.geom_id2name(i) or ""
+                    if ("finger" in n and "pad_collision" in n) or n.startswith("cube") or n.startswith("cubeA"):
+                        m.geom_friction[i, 0] = env._orig[0][i, 0] * f
+            if self.disturb.get("mass"):
+                m.body_mass[m.body_name2id(grasped.root_body)] = env._orig[1][m.body_name2id(grasped.root_body)] * float(self.disturb["mass"])
+
+            def place(cube, x, y, th):
+                z0 = float(env.table_offset[2] + cube.size[2]) + 0.0005
+                env.sim.data.set_joint_qpos(
+                    cube.joints[0],
+                    np.concatenate([[x, y, z0], [math.cos(th / 2), 0, 0, math.sin(th / 2)]]),
+                )
+
+            if task == "Stack":                     # OUR seeded randomisation: two cubes at least 11 cm apart, random yaws
+                while True:
+                    ax, ay, bx, by = [rng.uniform(-XY_RANGE, XY_RANGE) for _ in range(4)]
+                    if math.hypot(ax - bx, ay - by) > 0.11:
+                        break
+                place(env.cubeA, ax, ay, rng.uniform(0, 2 * math.pi))
+                place(env.cubeB, bx, by, rng.uniform(0, 2 * math.pi))
+            else:
+                th = rng.uniform(0, 2 * math.pi)
+                x = rng.uniform(-XY_RANGE, XY_RANGE)
+                y = rng.uniform(-XY_RANGE, XY_RANGE)
+                place(env.cube, x, y, th)
+        elif task == "Door":
+            dx0, dy0 = rng.uniform(-0.04, 0.04), rng.uniform(-0.04, 0.04)
+            door_obj = getattr(env, "door", None)
+            root_name = getattr(door_obj, "root_body", None) if door_obj is not None else None
+            if root_name and root_name in m.body_names:
+                bid = m.body_name2id(root_name)
+                m.body_pos[bid, 0] += dx0
+                m.body_pos[bid, 1] += dy0
+
+        env.sim.forward()
+        self.obs = env._get_observations(force_update=True)
+        self.key = "handle_pos" if task == "Door" else ("cube_pos" if task == "Lift" else "cubeA_pos")
+        self.start = self.obs[self.key].copy() if self.key in self.obs else np.zeros(3)
         self.frame_cb = None; self.t = 0; self.grip_prev = -1; self.attempts = 0; self.table = 0; self.shift = 0.0; self.maxh = 0.0; self.succ_step = None
         for ch in chunks: self.run(ch)
+
     def run(self, chunk):
         for entry in chunk:
             a = np.array(entry[:-1], float); n = int(entry[-1])
@@ -66,8 +98,13 @@ class Ep:
                 g = a[-1]
                 if g > 0 and self.grip_prev <= 0: self.attempts += 1
                 self.grip_prev = g; self.table += n_table_contacts(self.env) > 0
-                c = self.obs[self.key]; h = c[2] - self.start[2]; self.maxh = max(self.maxh, h)
-                if h < 0.01: self.shift = max(self.shift, float(np.linalg.norm(c[:2] - self.start[:2])))
+                if self.key in self.obs:
+                    c = self.obs[self.key]
+                    if self.task == "Door":
+                        self.shift = max(self.shift, float(np.linalg.norm(c[:2] - self.start[:2])))
+                    else:
+                        h = c[2] - self.start[2]; self.maxh = max(self.maxh, h)
+                        if h < 0.01: self.shift = max(self.shift, float(np.linalg.norm(c[:2] - self.start[:2])))
                 if self.disturb.get("nudge") and not self.nudged and self.t >= int(self.disturb.get("nudge_step", 15)):
                     self.nudged = True; cube = self.env.cube if self.task == "Lift" else self.env.cubeA
                     if self.obs[self.key][2] - self.start[2] < 0.01:     # only if the cube is still on the table
@@ -82,12 +119,25 @@ class Ep:
                     self.env.sim.data.set_joint_qpos(cube.joints[0], q); self.env.sim.data.set_joint_qvel(cube.joints[0], np.zeros(6)); self.env.sim.forward(); self.obs = self.env._get_observations(force_update=True)
                 if self.env._check_success(): self.succ_step = self.t
                 if self.frame_cb: self.frame_cb(self)
+
     def text(self, level):
         o = self.obs; e = o["robot0_eef_pos"]; gq = o["robot0_gripper_qpos"]; tail = f"grasp attempts {self.attempts}, table-contact steps {self.table}"
         if self.task == "Stack":
             a = o["cubeA_pos"]; b = o["cubeB_pos"]
             s = (f"step {self.t}/{HORIZON} | eef ({e[0]:.3f},{e[1]:.3f},{e[2]:.3f}) | gripper opening {abs(gq[0]-gq[1]):.3f} m | cubeA RED, to pick ({a[0]:.3f},{a[1]:.3f},{a[2]:.3f}) yaw {yaw(o['cubeA_quat'])%90:.0f}deg"
                  f" | cubeB GREEN, target ({b[0]:.3f},{b[1]:.3f},{b[2]:.3f}) | eef->cubeA ({a[0]-e[0]:+.3f},{a[1]-e[1]:+.3f},{a[2]-e[2]:+.3f}) | cubeA->cubeB ({b[0]-a[0]:+.3f},{b[1]-a[1]:+.3f},{b[2]-a[2]:+.3f}) | {tail}")
+        elif self.task == "Door":
+            h = o.get("handle_pos", e)
+            dp = o.get("door_pos", h)
+            r, p, yw = rpy_deg(o.get("robot0_eef_quat", [0.0, 0.0, 0.0, 1.0]))
+            hinge = float(np.atleast_1d(o.get("hinge_qpos", [0.0]))[0])
+            latch = float(np.atleast_1d(o.get("handle_qpos", [0.0]))[0])
+            s = (
+                f"step {self.t}/{HORIZON} | eef ({e[0]:.3f},{e[1]:.3f},{e[2]:.3f}) rpy ({r:.0f},{p:.0f},{yw:.0f})deg"
+                f" | gripper opening {abs(gq[0]-gq[1]):.3f} m | door_center ({dp[0]:.3f},{dp[1]:.3f},{dp[2]:.3f})"
+                f" | handle ({h[0]:.3f},{h[1]:.3f},{h[2]:.3f}) | eef->handle ({h[0]-e[0]:+.3f},{h[1]-e[1]:+.3f},{h[2]-e[2]:+.3f})"
+                f" | handle_latch_rad {latch:+.3f} | door_hinge_rad {hinge:+.3f} | {tail}"
+            )
         else:
             c = o["cube_pos"]
             s = (f"step {self.t}/{HORIZON} | eef ({e[0]:.3f},{e[1]:.3f},{e[2]:.3f}) | gripper opening {abs(gq[0]-gq[1]):.3f} m | cube ({c[0]:.3f},{c[1]:.3f},{c[2]:.3f}) yaw {yaw(o['cube_quat'])%90:.0f}deg"
@@ -95,7 +145,7 @@ class Ep:
         if level in ("L1", "L0"): s += f" | joints {np.round(o['robot0_joint_pos'],2).tolist()} vel {np.round(o['robot0_joint_vel'],2).tolist()}"
         return s
 def load(): return json.load(open(ST))
-def tag(ep): return "SUCCESS" if ep.succ_step else ("TIME UP" if ep.t >= HORIZON else "running")
+def tag(ep): return "SUCCESS" if ep.succ_step is not None else ("TIME UP" if ep.t >= HORIZON else "running")
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "init": json.dump(dict(level=sys.argv[2], task=(sys.argv[5] if len(sys.argv) > 5 else "Lift"), eps=[dict(seed=int(sys.argv[4]) + k, chunks=[]) for k in range(int(sys.argv[3]))]), open(ST, "w")); print("ok")

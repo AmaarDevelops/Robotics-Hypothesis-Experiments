@@ -45,6 +45,25 @@ A chunk is a list of entries [dx, dy, dz, drx, dry, drz, grip, repeat] (repeat =
 State you receive: eef = position of the point between the fingertips; gripper opening (m); cube A position and yaw; cube B position; eef->cubeA and cubeA->cubeB vectors; number of grasp attempts; table-contact steps (fingertips touching the table: avoid). You have at most 300 steps in total.
 {HINTS}{PROTOCOL}
 Reply with ONLY JSON: {{"chunk": [[dx, dy, dz, 0, 0, 0, grip, repeat], ...], "reason": "one short sentence"}}"""
+
+DOOR_L2 = """You control a Franka Panda robot arm in a physics simulator (robosuite 'Door' task). GOAL: open the hinged door by unlatching/turning its handle and pulling the door open past ~0.30 rad (~17 deg). You act by sending ACTION CHUNKS and after each chunk you receive the new state, so you can correct yourself.
+
+Context & Object Affordance:
+- Your gripper starts pointing straight down (rpy ≈ (180, 0, 0)), with fingertips extending ~10 cm forward from `eef` along the gripper's pointing axis. Rotate the wrist (`drx`/`dry`) so the fingers point horizontally toward the door (`-y`) before approaching the handle.
+- The door hinge is on the left edge (opposite the handle side of `door_center`). The handle is a horizontal lever (~3-4 cm thick): depressing/rotating it downward in the positive direction (`handle_latch_rad` reaching ~+0.5 to +0.7 rad) disengages the latch so you can pull the door along a circular arc toward you (`+y` and `+x`, with light `-z` pressure).
+- Single-phase chunks & grasp discipline: NEVER combine opening (`grip = -1`), closing (`grip = +1`), and pulling in the same chunk. First align within 1 cm of the handle with `grip = -1`; next send a dedicated close chunk (`grip = +1`, 10 steps); once `gripper opening` is ~0.03-0.045 m and `handle_latch_rad` is positive (~+0.5 rad or higher), keep `grip = +1` and pull gently along `+y / +x` (do NOT re-open while holding a turned latch). Only re-open (`grip = -1`) if `gripper opening` drops below `0.015 m` (slipped/empty).
+
+Each action is [dx, dy, dz, drx, dry, drz, grip], numbers in [-1, 1], applied for `repeat` simulation steps (20 steps = 1 second).
+- dx, dy, dz command end-effector translation in the world frame (x forward, y left, z up). Nominal scale: {SCALE}.
+- drx, dry, drz rotate the gripper around world x, y, z axes (1.0 is about 0.1 rad per step); use non-zero values if you need to orient the gripper or turn a handle.
+- grip: -1 = open, +1 = close.
+A chunk is a list of entries [dx, dy, dz, drx, dry, drz, grip, repeat] (repeat = integer 1-30). Total steps in one chunk must be at most 30.
+
+State you receive: eef = position of the point between the fingertips (plus rpy orientation in degrees); gripper opening (m); door_center position; handle position; eef->handle vector; handle_latch_rad (how far the handle latch is turned); door_hinge_rad (how wide the door is open); grasp attempts; table-contact steps. You have at most 300 steps in total.
+{HINTS}{PROTOCOL}
+Reply with ONLY JSON: {{"chunk": [[dx, dy, dz, drx, dry, drz, grip, repeat], ...], "reason": "one short sentence"}}"""
+
+
 HINTS_STACK = "Hints: the cubes are about 4 cm wide and the open gripper about 8 cm; close only when the fingertips are at cube A's height and centred on it; keep closing for about 10 steps; lift before moving sideways; when cube A sits on cube B its centre is about 4.3 cm above cube B's centre (cubeA->cubeB dz about -0.043); align cube A over cube B within about 5 mm in x and y before lowering and releasing."
 PROTOCOL_STACK = ("\nProtocol (follow it strictly): (1) APPROACH cube A with grip = -1 and no closing; check eef->cubeA after each chunk. (2) When |dx|,|dy| < 0.01 and the fingertips are at cube A's height, send a chunk that ONLY closes (grip = +1, 10 steps). "
                   "(3) If the opening is about 0.04-0.06 the cube is held: LIFT straight up about 8 cm (grip = +1). (4) CARRY it in x/y over cube B (grip = +1, no downward motion). (5) FINE-ALIGN until |cubeA->cubeB dx| and |dy| are both < 0.005. "
@@ -97,7 +116,7 @@ def parse_chunk(txt, level):
         for e in ch:
             try:
                 e = [float(x) for x in e]
-                if len(e) == need - 1: e = e[:-1] + [e[-1]]        # tolerate a missing repeat -> handled below
+                if len(e) == need - 1: e = e[:-1] + [e[-1]]
                 if len(e) != need: raise ValueError
                 n = int(max(1, min(round(e[-1]), MAX_STEPS_PER_CHUNK))); n = min(n, MAX_STEPS_PER_CHUNK - total)
                 if n <= 0: break
@@ -122,17 +141,21 @@ def call_llm(bud, messages, temperature):
     return "", 0.0
 def mock_chunk(ep, level):
     """SCRIPTED stand-in (NOT an LLM): proportional chunk controller, used only to test the pipeline."""
+    if ep.task == "Door":
+        h = ep.obs.get("handle_pos", ep.obs["robot0_eef_pos"])
+        d = h - ep.obs["robot0_eef_pos"]
+        v = lambda x: float(np.clip(x / 0.0105, -1, 1))
+        return [[v(d[0]) * .8, v(d[1]) * .8, v(d[2]) * .8, 0, 0, 0, -1, 5]]
     o = ep.obs; e = o["robot0_eef_pos"]; c = o["cube_pos"]; d = c - e; v = lambda x: float(np.clip(x / 0.0105, -1, 1))
     if ep.attempts == 0 and (np.linalg.norm(d[:2]) > 0.006 or abs(d[2] + 0.0) > 0.012 and e[2] > c[2] + 0.02):
         z = c[2] + 0.12 if np.linalg.norm(d[:2]) > 0.01 and e[2] < c[2] + 0.1 else c[2] + 0.005
         tgt = np.array([c[0], c[1], z]) - e; return [[v(tgt[0]) * .8, v(tgt[1]) * .8, v(tgt[2]) * .8, 0, 0, 0, -1, 2]]
     if ep.attempts == 0: return [[0, 0, 0, 0, 0, 0, 1, 10]]
     return [[0, 0, 1.0, 0, 0, 0, 1, 8]]
-
 def mock_chunk_stack(ep):
     """SCRIPTED stand-in (NOT an LLM) for Stack: staged proportional controller, used only to test the pipeline."""
     o = ep.obs; e = o["robot0_eef_pos"]; A = o["cubeA_pos"]; B = o["cubeB_pos"]; ph = getattr(ep, "mphase", 0)
-    def mv(t, g, tol=0.008): 
+    def mv(t, g, tol=0.008):
         d = np.array(t) - e; return None if np.linalg.norm(d) < tol else [[*(np.clip(d / 0.0105, -1, 1) * 0.8), 0, 0, 0, g, 2]]
     while True:
         if ph == 0: c = mv([A[0], A[1], A[2] + 0.12], -1, 0.01) if np.linalg.norm(A[:2] - e[:2]) > 0.012 or e[2] > A[2] + 0.1 else None
@@ -154,9 +177,13 @@ def mock_chunk_stack(ep):
         if ph == 7: return [[0, 0, 0.8, 0, 0, 0, -1, 6]]
         ep.mphase = ph
         if c is not None: return c
-SELFCAL = ("\nCalibration (mandatory): the nominal scale above may be wrong. After every chunk, compare the eef position before and after it with what you commanded. "
-           "Your JSON must have the form {\"calibration\": {\"cm_per_unit_step\": <number or null>}, \"chunk\": [...], \"reason\": \"...\"}, where cm_per_unit_step = (realised eef displacement along the commanded direction, in cm) / (action value x number of steps) "
-           "for the chunk you just executed (null before the first chunk). Then size your next actions with your latest estimate: action = desired displacement in cm / (cm_per_unit_step x steps).")
+SELFCAL = (
+    "\nCalibration & Feedback (mandatory): the nominal scale above may be wrong. After EVERY chunk, recompute cm_per_unit_step from the exact before/after eef displacement for THAT chunk (do NOT copy an old number; use null if no translation was commanded). "
+    "If realised displacement is near 0 despite a non-zero command, something is physically blocking the gripper or orientation—diagnose the obstruction/angle and adjust instead of repeating the same move. "
+    "If gripper opening is < 0.01 m after closing, you missed the grasp—re-open before trying again. "
+    'Your JSON must have the form {"calibration": {"cm_per_unit_step": <number or null>}, "chunk": [...], "reason": "..."}, where cm_per_unit_step = (realised eef displacement along the commanded direction, in cm) / (action value x number of steps) for the chunk you just executed (null before the first chunk). '
+    "Then size your next actions with your latest estimate: action = desired displacement in cm / (cm_per_unit_step x steps)."
+)
 def realised_scale(before, after, chunk):
     """harness-side TRUTH (never shown to the model): realised cm per (unit action x step) along the commanded direction"""
     cmd = np.zeros(3)
@@ -171,17 +198,21 @@ def extract_scale(txt):
             except Exception: return None
     return None
 DIST = {"nudge": dict(nudge=True, nudge_step=15, nudge_cm=3.0), "drop": dict(drop=True, drop_h=0.012), "slick": dict(friction=0.02, mass=20)}
-def disturb_of(a): 
+def disturb_of(a):
     d = {}
     for k in [x for x in (a.disturb or "").split(",") if x]: d.update(DIST[k])
     return d
 def tag_of(a):
-    parts = [n for n, f in (("protocol", a.protocol), ("scale", a.honest_scale), ("selfcal", a.selfcal), ("nohints", a.no_hints)) if f] + [x for x in (a.disturb or "").split(",") if x]; return "+".join(parts) or "plain"
+    parts = [n for n, f in (("protocol", a.protocol), ("scale", a.honest_scale), ("selfcal", a.selfcal), ("nohints", a.no_hints)) if f] + [x for x in (a.disturb or "").split(",") if x]
+    return "+".join(parts) or "plain"
 def run(a, bud):
-    tag = tag_of(a); maxc = a.max_chunks or ((30 if a.task == "Stack" else 20) if a.level == "L2" else 40); env = Lm.make(a.level, task=a.task)
-    base = (STACK_L2 if a.task == "Stack" else TASK[a.level])
-    extra = ((PROTOCOL_STACK if a.task == "Stack" else PROTOCOL) if a.protocol else "") + (SELFCAL if a.selfcal else "")
-    task = base.format(SCALE=SCALE[a.level][1 if a.honest_scale else 0], HINTS="" if a.no_hints else (HINTS_STACK if a.task == "Stack" else HINTS), PROTOCOL=extra)
+    tag = tag_of(a)
+    maxc = a.max_chunks or ((30 if a.task in ("Stack", "Door") else 20) if a.level == "L2" else 40)
+    env = Lm.make(a.level, task=a.task)
+    base = DOOR_L2 if a.task == "Door" else (STACK_L2 if a.task == "Stack" else TASK[a.level])
+    proto = "" if a.task == "Door" else ((PROTOCOL_STACK if a.task == "Stack" else PROTOCOL) if a.protocol else "")
+    hints = "" if (a.no_hints or a.task == "Door") else (HINTS_STACK if a.task == "Stack" else HINTS)
+    task = base.format(SCALE=SCALE[a.level][1 if a.honest_scale else 0], HINTS=hints, PROTOCOL=proto + (SELFCAL if a.selfcal else ""))
     print(f"\n##### condition: {tag} | task {a.task} | level {a.level} | " + ("MOCK (scripted, NOT an LLM)" if a.mock else "model " + os.environ["LLM_MODEL"]) + f" | requests used so far {bud.n}/{bud.cap}")
     rows = []
     for k in range(a.episodes):
@@ -221,7 +252,7 @@ def run(a, bud):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--mock", action="store_true"); ap.add_argument("--level", default="L2", choices=["L2", "L1"]); ap.add_argument("--episodes", type=int, default=3)
-    ap.add_argument("--task", default="Lift", choices=["Lift", "Stack"]); ap.add_argument("--seed0", type=int, default=None); ap.add_argument("--cap", type=int, default=45); ap.add_argument("--temperature", type=float, default=0.3)
+    ap.add_argument("--task", default="Lift", choices=["Lift", "Stack", "Door"]); ap.add_argument("--seed0", type=int, default=None); ap.add_argument("--cap", type=int, default=45); ap.add_argument("--temperature", type=float, default=0.3)
     ap.add_argument("--honest-scale", action="store_true", help="tell the model the true action scale (1 cm per unit step)"); ap.add_argument("--protocol", action="store_true", help="add the explicit approach/close/lift protocol")
     ap.add_argument("--selfcal", action="store_true", help="make the model estimate the scale itself from the observed motion (the nominal 5 cm figure stays wrong)")
     ap.add_argument("--disturb", default="", help="SURPRISES the model is not told about, comma list: nudge (cube moved 3 cm at step 15), drop (cube slips out just after lifting), slick (friction x0.02, cube 20x heavier)"); ap.add_argument("--no-hints", action="store_true"); ap.add_argument("--max-chunks", type=int, default=0)
@@ -230,10 +261,9 @@ if __name__ == "__main__":
     if not a.mock:
         for k in ("LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"):
             if not os.environ.get(k): sys.exit(f"Missing {k}. Copy .env.example to .env and fill it in.")
-    a.seed0 = a.seed0 if a.seed0 is not None else (200 if a.task == "Stack" else 100); bud = Budget(a.cap)
+    a.seed0 = a.seed0 if a.seed0 is not None else (300 if a.task == "Door" else (200 if a.task == "Stack" else 100)); bud = Budget(a.cap)
     for cond in (a.sweep.split(",") if a.sweep else [None]):
         if cond is not None:
             parts = set(cond.strip().split("+")) - {"plain"}; a.protocol = "protocol" in parts; a.honest_scale = "scale" in parts; a.selfcal = "selfcal" in parts; a.no_hints = "nohints" in parts; a.disturb = ",".join(p for p in ("nudge", "drop", "slick") if p in parts)
         if a.selfcal and a.honest_scale: sys.exit("--selfcal and --honest-scale contradict each other")
         run(a, bud)
-    print("REFERENCE (Claude as controller, same harness): Lift seeds 100-104: 5/5, 32 steps, 5 chunks; Stack seeds 200-204: 5/5, 68-70 steps, 9 chunks.")
