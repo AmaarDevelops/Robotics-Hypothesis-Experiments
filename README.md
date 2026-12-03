@@ -1,90 +1,144 @@
-# Embodied LLM Control & Online Self-Calibration in Robosuite (`ladder_simulation_3`)
+# Robotics Hypothesis Experiments (`Robotics-Hypothesis-Experiments`)
 
-This repository investigates whether a **pre-trained, text-only LLM** (`nvidia/nemotron-3-ultra-550b-a55b:free`) can act directly as a continuous low-level controller for a 7-DOF Franka Panda arm in `robosuite`—with **zero reinforcement learning**, **zero teleoperation demonstrations**, and **zero weight updates**—by pairing pre-trained physical common sense with **1-step online scale self-calibration** (`cm_per_unit_step`), followed by **Step 4** distillation and simulation RL.
-
----
-
-## Core Results at a Glance
-
-| Phase / Task | Condition | Outcome | Key Quantitative Findings |
-| :--- | :--- | :--- | :--- |
-| **Phase 1: `Lift` 2×2 Ablation** *(Seeds 103–105)* | `protocol + selfcal` | **`3/3` (`100%`)** | Discovered hidden `1.2 cm/step` motor scale in 1 move (**`3%` median error**); `48.7` mean steps; **`1–2 mm`** unintended cube push. |
-| **Phase 2: Multi-Stage `Stack`** *(Seeds 202–204)* | `protocol + selfcal` | **`3/3` (`100%`)** | Zero-shot 3D pick, transport, and placement within **`1–3 mm`**; recovered mid-episode from a `2.7 cm` off-center edge pinch on Seed 204. |
-| **Phase 3a: Surprise `Nudge`** *(Seeds 103–104)* | `protocol + selfcal` | **`2/2` (`100%`)** | Cube secretly shifted **`3 cm` at step 15**; model tracked updated coordinates and grasped on attempt #1. |
-| **Phase 3b: Surprise `Drop`** *(Seeds 103–104)* | `protocol + selfcal` | **`2/2` (`100%`)** | Cube slipped out mid-lift (`0.006 m` empty opening); model diagnosed the drop, re-opened, chased the rolling cube, and re-grasped. |
-| **Verified Core Total** | **`protocol + selfcal`** | **`10/10` (`100%`)** | **Zero RL training or demos; 1–3 mm spatial precision + causal shock recovery.** |
-| **Phase 3c: Surprise `Slick`** *(Seed 103)* | `protocol + selfcal` | **`0/1` (Hardware Limit)** | `0.02×` friction + `20×` mass (`1,000×` grip force required); model detected slip and re-aligned within `1 mm` 3×, blocked by parallel-jaw stall force. |
-| **Phase 4: Hinged `Door`** *(Seed 300, `v1–v7`)* | `selfcal` | **`0/1` (Control Ceiling)** | Grasped handle and turned latch up to **`+0.900 rad` (`52°`)**, but stalled before `0.30 rad` hinge opening (`13–135 s` latency, coupled 3D rotations & slip loops). |
+A robotics experimentation repository investigating **closed-loop proprioceptive self-calibration, tactile-reflex sensory-motor harnessing, physical failure boundaries, and edge policy distillation (SFT + GRPO)** in MuJoCo (`robosuite` and companion simulation harnesses).
 
 ---
 
-## Key Scientific Findings
+## Architectural Thesis: Why Decoupled Reasoning + Reflexes Beats Brute-Force Training
 
-### 1. Proprioceptive Blindness Was the Bottleneck (2×2 Ablation on `Lift`, Seeds 103–105)
-Early LLM robot controllers fail not because they lack 3D spatial knowledge, but because they do not know how raw action magnitudes map to physical displacement. Intentionally seeding a false `5 cm/step` nominal scale (true scale `~1.2 cm/step`) across four conditions on identical seeds isolated the exact mechanism:
+Current embodied pipelines rely on either tabula-rasa RL ($10^5$–$10^7$ simulation steps and fragile per-task reward shaping) or end-to-end Vision-Language-Action (VLA) imitation ($10^3$–$10^5$ costly human teleoperation demonstrations that degrade under distribution shift). By pairing a frozen reasoning LLM (`nvidia/nemotron-3-ultra-550b-a55b`) with **online proprioceptive self-calibration** (`cm_per_unit_step`) and **task-agnostic peripheral reflexes** (`contact_force` telemetry + a $20\text{ Hz}$ per-step mid-chunk `SLIP_STOP` reflex), this architecture achieves millimeter-accurate manipulation and articulated contact control **zero-shot with zero training**:
 
-| Condition | Success | Mean Steps | Mean API Calls | Total Table Contacts | Cube Pushed | Behavior |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`plain`** *(no rules, wrong scale)* | `2/3`* | `39.5` | `5.0` | `1` | `3–7 mm` | Strong native prior, but Seed 105 rushed a combined approach+close+lift chunk and closed on empty air. |
-| **`protocol` only** *(rules, wrong scale)* | `2/3` | `135.5` | `12.7` | `0` | `0–6 mm` | Over-cautious decay loop; Seed 104 timed out after 20 calls with `0` grasp attempts. |
-| **`scale` only** *(no rules, true `1 cm` scale)* | `3/3` | `49.0` | `3.3` | `8` | `3–6 mm` | Fastest API efficiency (`3.3` calls/ep), but lacked pre-grasp alignment discipline (`8` table contacts). |
-| **`protocol + selfcal`** *(rules + self-measured scale)* | **`3/3`** | **`48.7`** | **`5.3`** | **`4`** | **`1–2 mm`** | **Best precision & autonomy:** Measured scale live (`0.03` median relative error) with zero human scale hints. |
-
-*\*Seed 105 in `plain` paused at step 73 due to request cap after missing an early mid-air close.*
-
-### 2. Why `Door` (`v1–v7`) Defines the Exact Boundary of Text-Only Control
-Across seven systematic iterations on `robosuite`'s `Door` task (`Door_hinge` range `[0.0, 0.4]` rad, handle displacement `[+0.032, +0.124, -0.117]` m when open), the LLM demonstrated clear physical reasoning—rotating its wrist horizontally, navigating around doorframe collisions, grasping the lever, and depressing `Door_latch_joint` to **`+0.900 rad` (`v5`)** and **`+0.669 rad` (`v6`)**. However, `Door` remained `0/1` (`TIME UP` at 300 steps) and was frozen at `v7` rather than over-patching prompts into a brittle prose state machine, establishing three concrete limits of zero-shot text control:
-* **Coupled 3D Euler Rotations & Hinge Arc:** Holding a spring-loaded lever at a `~50°` tilt while simultaneously tracing a curved `(+x, +y, -z)` circular hinge arc in world-frame `[dx, dy, dz, drx, dry, drz]` coordinates causes parallel-jaw slips (`gripper opening` dropping to `0.002–0.004 m`).
-* **Absence of Tactile / Force Feedback:** Without fingertip contact forces, slip detection relies solely on discrete post-chunk `gripper opening` snapshots, occasionally triggering open/close loops when `eef` drifts away from the handle.
-* **Inference Latency:** Multi-ten-second turn latency (`13–135 s` per chunk on a 550B reasoning endpoint) prevents continuous high-frequency impedance compliance.
+| Paradigm | Data / RL Required | Shock Recovery | Core Bottleneck |
+| :--- | :---: | :---: | :--- |
+| **Tabula-Rasa RL** | $10^5$–$10^7$ sim steps | Low | Per-task reward shaping; brittle transfer |
+| **End-to-End VLAs** *(OpenVLA, $\pi_0$)* | $10^3$–$10^5$ teleop demos | Brittle | Human teleop cost; replays blind chunks |
+| **Ours (`550B` + Self-Cal + Reflex)** | **0 demos / 0 RL** | **`100%` (`Nudge` / `Drop`)** | Cloud API latency (`13.85 s`); needs continuous edge head |
 
 ---
 
-## Step 4 Architecture: SFT Warm-Start + Sim-RL
+## Core Hypothesis & Findings (`ladder_simulation_3`)
 
-To bridge the gap between zero-shot physical common sense and real-time, full-DOF motor control:
+> **Falsifiable Claim:** Given structured 3D state telemetry, a frozen, pre-trained reasoning LLM—with zero RL training, zero teleoperation demonstrations, and zero weight updates—can act as a millimeter-accurate (`1–3 mm`), shock-recovering low-level chunked controller when grounded by **online proprioceptive self-calibration** (`cm_per_unit_step`), and can unlock articulated, spring-loaded contact manipulation (`Door`) when augmented with **wrist contact-force telemetry** and a **$20\text{ Hz}$ mid-chunk slip-stop reflex**, while exposing clear token-space bottlenecks during `3B` edge distillation.
 
-### Stage 4A — Supervised Fine-Tuning (SFT) on Verified Rollouts
-* Extract verified `(state -> {"cal": ..., "chunk": ...})` transitions from the `10/10` successful episodes (`Lift`, `Stack`, `Nudge`, `Drop`) using `export_sft_dataset.py` into compact JSONL format (omitting verbose chain-of-thought text to minimize token latency).
-* Fine-tune a compact local student model (e.g., `Qwen2.5-3B` / `7B` via QLoRA) to establish a sub-second local baseline on solved tasks.
+### Summary of Experimental Results
 
-### Stage 4B — Simulation Reinforcement Learning (Sim-RL)
-* Initialize from the Stage 4A SFT checkpoint and update weights directly in headless `robosuite` (`GRPO` / `PPO`) with dense physical rewards:
-  * **Positive rewards:** `handle_latch_rad` unlatch progress, `door_hinge_rad` advancement past `0.30 rad`, and sustained handle engagement (`0.03–0.045 m` opening).
-  * **Penalties:** Handle slips (`gripper opening < 0.015 m`), empty-air closes far from the handle, table contact, and malformed JSON.
-* Apply domain randomization (hinge stiffness, latch resistance, object mass/friction) after stabilizing core control to generalize beyond single-seed setups.
+| Phase / Regime | Task | Outcome | Key Quantitative & Behavioral Findings |
+| :--- | :--- | :---: | :--- |
+| **Phase 1: `Lift` 2×2 Ablation** *(Seeds 103–105)* | `protocol + selfcal` | **`3/3` (`100%`)** | Calibrated `~1.2 cm/step` gain (`1.22` vs. `1.231` true scale, `0.9%` error); `1` grasp attempt/ep; `1–2 mm` cube shift |
+| **Phase 2: Multi-Stage `Stack`** *(Seeds 202–204)* | `protocol + selfcal` | **`3/3` (`100%`)** | `1` grasp attempt/ep; `1–3 mm` alignment; reversed wrong-way move (Seed 202) and compensated for `2.7 cm` edge grasp (Seed 204) |
+| **Phase 3a: Surprise `Nudge`** *(Seeds 103–104)* | `protocol + selfcal` | **`2/2` (`100%`)** | Tracked `~3.4 cm` sideways cube shift at step 15 via updated `eef->cube` vector; grasped on attempt #1 |
+| **Phase 3b: Surprise `Drop`** *(Seeds 103–104)* | `protocol + selfcal` | **`2/2` (`100%`)** | Detected mid-lift drop (`0.006 m` opening, `cube z` back to `0.821 m`), re-opened, tracked shifted/rotated cube, and re-grasped |
+| **Verified Core Suite Total** | **`protocol + selfcal`** | **`10/10` (`100%`)** | Zero RL episodes, zero human demos, `1–3 mm` precision, and `100%` recovery across `Nudge` and `Drop` |
+| **Phase 3c: `Slick` Boundary** *(Seed 103)* | `selfcal + reflex` | **`0/1`** *(Physics Limit)* | Severe friction reduction & mass increase (`0.02×` friction, `20×` mass); detected slip and re-aligned within `~1 mm` 3×, bounded by parallel-jaw normal force |
+| **Phase 4a: Hinged `Door` Baseline** *(Seed 300, `v1–v7`)* | `selfcal` *(blind chunks)* | **`0/1`** *(Blind Drift)* | Rotated `handle_latch_rad` up to `+0.900 rad` (`v5`), but open-loop chunks slipped off the handle and drifted `16 cm` while pulling empty air |
+| **Phase 4b: Hinged `Door` + Reflex** *(Seed 300)* | **`selfcal + reflex`** | **`1/1` (`100%`)** | **Full completion in `244` steps (`18` chunks)**; `contact_force` tracked latch load (`27.2 N -> 82.8 N`) and release (`7.5 N`); `0` table contacts; `13.85 s` median latency |
+| **Phase 4c: `Door` Multi-Seed Stress** *(Seeds 301–302)* | `selfcal + reflex` | **`0/2*`** *(Budget-Capped)* | **Seed 301:** Hit `30`-chunk cap at step `230` (`0.041 m` grip, `48.2 N`). **Seed 302:** Displaced `door_center` (`y: -0.317 -> -0.258 m`) before hitting `48`-request quota cap at step `240` |
+| **Stage 4A: `3B` Student SFT** | `Core / Lift` | **`0/6`** *(Numeric Drift)* | Achieved **`11×` inference speedup** (`~1.64 s` vs. `13.85 s`), but `2–5 mm` autoregressive text-token coordinate errors compounded into OOD states |
+| **Stage 4B: `3B` Student GRPO** *(G=4)* | `Lift` & `Door` | **`0/25` & `0/5`** | Short-budget GRPO struggled with sparse, tightly coupled multi-phase reward horizons (`approach -> align -> grasp -> lift/unlatch`) |
+
+*\*Runs terminated by step/chunk/API quota caps rather than catastrophic divergence (`1/3` or `33.3%` full completion across Seeds 300–302).*
+
+---
+
+## Key Insights & Architectural Findings
+
+### 1. Proprioceptive Scale Grounding (`Lift` 2×2 Ablation, Seeds 103–105)
+
+Comparing `plain`, `protocol`, `scale`, and `protocol + selfcal` on seeds `103–105` (with a nominal `~5 cm/step` prompt hint vs. a `~1.2 cm/step` realized gain) showed that online kinematic calibration is essential for consistent, low-error execution:
+
+| Condition | Success | Mean Steps | Mean Calls | Table Contacts | Cube Shift | Behavioral Takeaway |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`plain`** *(no rules, wrong `5 cm` scale)* | `2/3`* | `39.5` | `5.0` | `1` | `3–7 mm` | Adapts quickly on two seeds, but can combine approach/close/lift or close early in mid-air |
+| **`protocol` only** *(rules, wrong `5 cm` scale)* | `2/3` | `135.5` | `12.7` | `0` | `0–6 mm` | Strict tolerances with uncalibrated step sizing slow convergence; Seed 104 hit the 20-call cap with `0` grasps |
+| **`scale` only** *(no rules, true `1 cm` scale)* | `3/3` | `49.0` | `3.3` | `8` | `3–6 mm` | High call efficiency (`3.3` calls/ep), but higher table contact (`8` steps) without pre-grasp rules |
+| **`protocol + selfcal`** *(rules + self-measured scale)* | **`3/3`** | **`48.7`** | **`5.3`** | **`4`** | **`1–2 mm`** | Combines fast calibration (`~1.22` estimate) with low table contact and `1–2 mm` cube displacement |
+
+*\*In `plain`, Seed 105 stopped at step 73 (26-request cap) after an early mid-air close on chunk 4.*
+
+### 2. Anatomy of the `Door` Breakthrough (`contact_force` + $20\text{ Hz}$ `SLIP_STOP`)
+
+Augmenting `ep.run()` with two task-agnostic sensory-motor mechanisms unlocked articulated `Door` manipulation without task-specific planners or weight updates:
+
+1. **$20\text{ Hz}$ (Per-Step) Mid-Chunk Slip-Stop Reflex:** When holding an object (`grip == +1`) after starting a chunk with `gripper_opening > 0.020 m`, an abrupt aperture collapse below `0.012 m` halts the chunk immediately and returns control to the LLM. On Seed 300, when an early grasp slipped at chunk 3 (`0.013 m`), the reflex prevented runaway air-pulling and enabled immediate re-opening (`0.045 m`) and re-grasping on chunk 4.
+2. **Wrist Contact-Force Telemetry (`contact_force`):** Exposing resultant contact force ($\text{N}$) let the reasoning model monitor spring-loaded latch resistance climbing from `27.2 N` to `82.8 N` across chunks 2–12, recognize latch release when force dropped to `7.5 N` at chunk 15, and swing `door_center` cleanly from `(-0.189, -0.332, 1.100)` to `(-0.186, -0.255, 1.100)` by chunk 18 (`244` steps total).
+
+### 3. Why Token-Space Distillation & RL Fail at `3B` Scale
+
+While distilling teacher trajectories into a `3B` model delivers an **`11×` latency reduction** (`~1.64 s` vs. `13.85 s`), live closed-loop evaluation isolates three structural barriers:
+
+- **Covariate Shift Under Autoregressive Execution:** Millimeter-level (`2–5 mm`) coordinate errors accumulate across sequential chunks into out-of-distribution states absent from offline SFT demonstrations (`0/6`).
+- **Text-Token Numeric Bottleneck:** Emitting continuous Cartesian deltas and variable `repeat` horizons as decimal text tokens forces a compact language backbone to perform fine-grained spatial arithmetic through discrete token probabilities.
+- **Sparse & Coupled Reward Horizons in GRPO:** Short-budget GRPO ($G = 4$) fails on `Lift` (`0/25`) and `Door` (`0/5`) because positive reward requires tightly coupled multi-phase execution (`approach -> align -> close gripper -> lift/unlatch`).
+
+---
+
+## Future Architecture & Sim-to-Real Roadmap
+
+1. **Continuous 7D Action Heads Over Tokenized Floats:** Replace autoregressive JSON number generation with a lightweight continuous policy head predicting bounded 7D action vectors plus execution horizon in a single forward pass—eliminating token-level numeric drift and enabling continuous actor-critic RL (PPO/SAC).
+2. **Hierarchical Separation of Reasoning & Reflexes:** Pair a compact VLM/LLM for high-level phase selection and online `cm_per_unit_step` calibration with a deterministic high-frequency local controller for trajectory tracking, impedance control, and slip-reflex recovery.
+3. **Closed-Loop Sim-to-Real Iteration:** Scale vectorized simulation sweeps across randomized contact geometries and friction regimes, log structured failure tags on physical hardware runs, and feed hardware failure diagnostics back into targeted simulation domain randomization.
 
 ---
 
 ## Repository Structure
 
 ```text
-ladder_simulation_3/
-├── ladder.py                     # Deterministic robosuite wrapper (Lift, Stack, Door + disturbances)
-├── nemotron_ladder.py            # Chunked LLM controller, budget cap, resumable runner & self-calibration
-├── compare.py                    # Multi-condition aggregation and comparison table generator
-├── export_sft_dataset.py         # Stage 4A dataset exporter (verified SUCCESS runs -> compact JSONL)
-├── experiments/
-│   ├── 01_lift_2x2_ablation_seeds103-105/
-│   ├── 02_stack_selfcal_seeds202-204/
-│   ├── 03_disturbances_nudge_drop_slick/
-│   └── 04_door_opening/          # Full v1–v7 progression logs
-└── results/                      # Active scratchpad & API request counter
+Robot/
+├── README.md
+├── run.py
+├── selftest.py
+├── view_demo.py
+├── grasp_sim.py
+├── reference_outputs.json
+├── requirements.txt
+├── results/
+├── berry_simulation/
+├── ladder_simulation/
+├── ladder_simulation_phase2/
+└── ladder_simulation_3/
+    ├── ladder.py
+    ├── ladder_selftest.py
+    ├── nemotron_ladder.py
+    ├── compare.py
+    ├── render_replay.py
+    ├── export_sft_dataset.py
+    ├── sft_robot_control.jsonl
+    ├── requirements.txt
+    ├── results/
+    └── experiments/
+        ├── 01_lift_2x2_ablation_seeds103-105/
+        ├── 02_stack_selfcal_seeds202-204/
+        ├── 03_disturbances_nudge_drop_slick/
+        └── 04_door_opening/
+            ├── v1/
+            ├── v2_with_rpy/
+            ├── V3/
+            ├── V4/
+            ├── v5_latch_threshold/
+            ├── v6_lever_compliance/
+            └── v7_single_phase_06rad/
 ```
 
-## Quickstart
+---
+
+## Quickstart (`ladder_simulation_3`)
 
 ```bash
-# 1. Pipeline sanity check (scripted mock controller, 0 API calls)
+cd ladder_simulation_3
+
+# 1. Mock pipeline check (0 API calls)
 python nemotron_ladder.py --mock --task Lift --episodes 1 --selfcal --seed0 103
 
-# 2. Run self-calibrated LLM control on Lift or Stack (requires .env with OpenRouter/OpenAI-compatible key)
+# 2. Self-calibrated Lift and Stack runs
 python nemotron_ladder.py --task Lift --episodes 3 --protocol --selfcal --seed0 103 --cap 25
 python nemotron_ladder.py --task Stack --episodes 3 --protocol --selfcal --seed0 202 --cap 45
 
-# 3. Compare archived experiment conditions
+# 3. Dynamic perturbation tests (nudge, drop, slick)
+python nemotron_ladder.py --task Lift --episodes 2 --protocol --selfcal --disturb drop --seed0 103 --cap 35
+
+# 4. Aggregate & compare archived runs
 python compare.py experiments/01_lift_2x2_ablation_seeds103-105
 
-# 4. Export verified SUCCESS trajectories for Stage 4A SFT
+# 5. Export verified SUCCESS trajectories for Stage 4A SFT
 python export_sft_dataset.py
 ```

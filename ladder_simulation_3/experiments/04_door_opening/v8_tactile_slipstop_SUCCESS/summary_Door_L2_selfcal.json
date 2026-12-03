@@ -1,0 +1,33 @@
+{
+ "condition": "selfcal",
+ "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+ "task": "Door",
+ "level": "L2",
+ "episodes": 1,
+ "success": "1/1",
+ "chunks_per_episode": [
+  18
+ ],
+ "steps": [
+  244
+ ],
+ "grasp_attempts": [
+  2
+ ],
+ "table_contact_steps": [
+  0
+ ],
+ "cube_pushed_m": [
+  0.146
+ ],
+ "invalid_replies": [
+  0
+ ],
+ "median_latency_s": 13.85,
+ "requests_used": 19,
+ "self_calibration": {
+  "estimates_scored": 6,
+  "median_abs_rel_error": 0.273,
+  "estimates_missing": 0
+ }
+}
