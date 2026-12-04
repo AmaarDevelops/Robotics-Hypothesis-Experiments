@@ -106,6 +106,7 @@ Robot/
     ├── requirements.txt
     ├── results/
     └── experiments/
+        ├── videos
         ├── 01_lift_2x2_ablation_seeds103-105/
         ├── 02_stack_selfcal_seeds202-204/
         ├── 03_disturbances_nudge_drop_slick/
