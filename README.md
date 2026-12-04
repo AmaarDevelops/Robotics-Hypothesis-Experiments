@@ -91,6 +91,7 @@ Robot/
 ├── grasp_sim.py
 ├── reference_outputs.json
 ├── requirements.txt
+├── Robotics.pdf (The Research Paper)
 ├── results/
 ├── berry_simulation/
 ├── ladder_simulation/
