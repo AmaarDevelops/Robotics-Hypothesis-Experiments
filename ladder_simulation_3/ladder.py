@@ -7,9 +7,11 @@ LEVELS: L2 = end-effector delta pose  [dx,dy,dz,drx,dry,drz]  (+grip)  input in 
 grip: -1 = open, +1 = close.  Each chunk entry = [action numbers..., grip, repeat_count].   Success = robosuite's own Lift success flag."""
 import sys, json, os, math, numpy as np
 import robosuite as suite
+from vision_3d import RGBDLocalizer
+
 from robosuite.controllers import load_composite_controller_config, load_part_controller_config
 ST = "ladder_state.json"; HORIZON = 300; XY_RANGE = 0.06; TORQUE_SCALE = 2.0
-def make(level, render=False, task="Lift"):
+def make(level, render=False, task="Lift",vision = False):
     cfg = load_composite_controller_config(controller="BASIC", robot="Panda")
     if level in ("L1", "L0"):
         part = load_part_controller_config(default_controller="JOINT_POSITION" if level == "L1" else "JOINT_TORQUE")
@@ -17,8 +19,11 @@ def make(level, render=False, task="Lift"):
         if keep is not None: part["gripper"] = keep
         if level == "L0": part["output_max"] = [TORQUE_SCALE] * 7; part["output_min"] = [-TORQUE_SCALE] * 7   # default +-0.1 N*m cannot move the arm
         cfg["body_parts"]["right"] = part
-    return suite.make(task, robots="Panda", controller_configs=cfg, has_renderer=False, has_offscreen_renderer=render, use_camera_obs=False,
+    return suite.make(task, robots="Panda", controller_configs=cfg, has_renderer=False,
+                      has_offscreen_renderer=(render or vision), use_camera_obs=vision,
+                      camera_names="agentview", camera_heights=256, camera_widths=256, camera_depths=vision,
                       control_freq=20, horizon=10**6, ignore_done=True, reward_shaping=False, initialization_noise=None)
+
 def n_table_contacts(env):
     m = env.sim.model; d = env.sim.data; k = 0
     for i in range(d.ncon):
@@ -37,11 +42,19 @@ def rpy_deg(q):
     return r, p, yw
 class Ep:
     """one deterministic replayed episode"""
-    def __init__(self, env, seed, chunks, task="Lift", disturb=None):
+    def __init__(self, env, seed, chunks, task="Lift", disturb=None,vision=False):
+        self.localizer = RGBDLocalizer(env, "agentview", 256, 256) if vision else None
         np.random.seed(seed); self.seed_ = seed; self.env = env; self.task = task; self.disturb = disturb or {}; self.nudged = False; self.dropped = False; self.obs = env.reset(); rng = np.random.default_rng(seed)
         m = env.sim.model                       # SURPRISES: the model is never told about these. Restore originals first (the simulator object is shared between episodes).
         if not hasattr(env, "_orig"): env._orig = (m.geom_friction.copy(), m.body_mass.copy())
         m.geom_friction[:] = env._orig[0]; m.body_mass[:] = env._orig[1]
+
+        m.opt.gravity[:] = [0.0, 0.0, -9.81]
+
+        if self.disturb.get("gravity") is not None:
+            m.opt.gravity[:] = [0.0, 0.0, float(self.disturb["gravity"])]
+        self.gain_scale = float(self.disturb.get("gain", 1.0))
+
 
         if task in ("Lift", "Stack"):
             grasped = env.cube if task == "Lift" else env.cubeA
@@ -99,7 +112,11 @@ class Ep:
             a = np.array(entry[:-1], float); n = int(entry[-1])
             for _ in range(max(1, min(n, 30))):
                 if self.succ_step is not None or self.t >= HORIZON: return
-                a = np.clip(a, -1, 1); self.obs, r, d, i = self.env.step(a); self.t += 1
+                
+                a = np.clip(a, -1, 1)
+                a[:3] *= getattr(self, "gain_scale", 1.0)
+                self.obs, r, d, i = self.env.step(a); self.t += 1
+
                 g = a[-1]
                 if g > 0 and self.grip_prev <= 0: self.attempts += 1
                 self.grip_prev = g; self.table += n_table_contacts(self.env) > 0
@@ -133,7 +150,9 @@ class Ep:
         o = self.obs; e = o["robot0_eef_pos"]; gq = o["robot0_gripper_qpos"]; tail = f"grasp attempts {self.attempts}, table-contact steps {self.table}"
         stop_tag = f" | {self.early_stop}" if getattr(self, "early_stop", None) else ""
         if self.task == "Stack":
-            a = o["cubeA_pos"]; b = o["cubeB_pos"]
+            a = self.localizer.locate_cube(o, "red") if self.localizer else o["cubeA_pos"]
+            b = self.localizer.locate_cube(o, "green") if self.localizer else o["cubeB_pos"]
+
             s = (f"step {self.t}/{HORIZON} | eef ({e[0]:.3f},{e[1]:.3f},{e[2]:.3f}) | gripper opening {abs(gq[0]-gq[1]):.3f} m | cubeA RED, to pick ({a[0]:.3f},{a[1]:.3f},{a[2]:.3f}) yaw {yaw(o['cubeA_quat'])%90:.0f}deg"
                  f" | cubeB GREEN, target ({b[0]:.3f},{b[1]:.3f},{b[2]:.3f}) | eef->cubeA ({a[0]-e[0]:+.3f},{a[1]-e[1]:+.3f},{a[2]-e[2]:+.3f}) | cubeA->cubeB ({b[0]-a[0]:+.3f},{b[1]-a[1]:+.3f},{b[2]-a[2]:+.3f}) | {tail}{stop_tag}")
         elif self.task == "Door":
@@ -154,7 +173,8 @@ class Ep:
                 f" | handle_latch_rad {latch:+.3f} | door_hinge_rad {hinge:+.3f} | {tail}{stop_tag}"
             )
         else:
-            c = o["cube_pos"]
+            c = self.localizer.locate_cube(o, "red") if self.localizer else o["cube_pos"]
+
             s = (f"step {self.t}/{HORIZON} | eef ({e[0]:.3f},{e[1]:.3f},{e[2]:.3f}) | gripper opening {abs(gq[0]-gq[1]):.3f} m | cube ({c[0]:.3f},{c[1]:.3f},{c[2]:.3f}) yaw {yaw(o['cube_quat'])%90:.0f}deg"
                  f" | eef->cube ({c[0]-e[0]:+.3f},{c[1]-e[1]:+.3f},{c[2]-e[2]:+.3f}) | cube lifted {c[2]-self.start[2]:+.3f} m | {tail}{stop_tag}")
         if level in ("L1", "L0"): s += f" | joints {np.round(o['robot0_joint_pos'],2).tolist()} vel {np.round(o['robot0_joint_vel'],2).tolist()}"

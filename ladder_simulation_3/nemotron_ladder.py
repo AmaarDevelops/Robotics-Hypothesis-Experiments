@@ -197,18 +197,28 @@ def extract_scale(txt):
             try: return None if cal.get("cm_per_unit_step") is None else float(cal["cm_per_unit_step"])
             except Exception: return None
     return None
-DIST = {"nudge": dict(nudge=True, nudge_step=15, nudge_cm=3.0), "drop": dict(drop=True, drop_h=0.012), "slick": dict(friction=0.02, mass=20)}
+DIST = {
+    "nudge": dict(nudge=True, nudge_step=15, nudge_cm=3.0),
+    "drop": dict(drop=True, drop_h=0.012),
+    "slick": dict(friction=0.02, mass=20),
+    "space": dict(gravity=-1.62),                                       # Lunar 0.16g low-gravity inertia
+    "construction": dict(mass=8.0, gain=0.5),                           # 8x heavy payload + 50% actuator sag
+    "agri": dict(nudge=True, nudge_step=12, nudge_cm=3.0, friction=0.35), # Windy sway + 0.35x fruit skin friction
+}
+
 def disturb_of(a):
     d = {}
     for k in [x for x in (a.disturb or "").split(",") if x]: d.update(DIST[k])
     return d
 def tag_of(a):
-    parts = [n for n, f in (("protocol", a.protocol), ("scale", a.honest_scale), ("selfcal", a.selfcal), ("nohints", a.no_hints)) if f] + [x for x in (a.disturb or "").split(",") if x]
+    parts = [n for n, f in (("protocol", a.protocol), ("scale", a.honest_scale), ("selfcal", a.selfcal), ("vision", getattr(a, "vision", False)), ("nohints", a.no_hints)) if f] + [x for x in (a.disturb or "").split(",") if x]
     return "+".join(parts) or "plain"
+
 def run(a, bud):
     tag = tag_of(a)
     maxc = a.max_chunks or ((30 if a.task in ("Stack", "Door") else 20) if a.level == "L2" else 40)
-    env = Lm.make(a.level, task=a.task)
+    env = Lm.make(a.level, task=a.task, vision=getattr(a, "vision", False))
+
     base = DOOR_L2 if a.task == "Door" else (STACK_L2 if a.task == "Stack" else TASK[a.level])
     proto = "" if a.task == "Door" else ((PROTOCOL_STACK if a.task == "Stack" else PROTOCOL) if a.protocol else "")
     hints = "" if (a.no_hints or a.task == "Door") else (HINTS_STACK if a.task == "Stack" else HINTS)
@@ -218,7 +228,8 @@ def run(a, bud):
     for k in range(a.episodes):
         seed = a.seed0 + k; f = f"results/{'mock_' if a.mock else ''}{a.task}_{a.level}_{tag}_seed{seed}.json"
         S = json.load(open(f)) if os.path.exists(f) else dict(task=a.task, condition=tag, seed=seed, chunks=[], messages=[{"role": "system", "content": SYSTEM}, {"role": "user", "content": task}], invalid=0, latency=[], done=False, calib=[], last_true=None)
-        S.setdefault("disturb", disturb_of(a)); ep = Lm.Ep(env, seed, S["chunks"], a.task, S["disturb"])
+        S.setdefault("disturb", disturb_of(a)); ep = Lm.Ep(env, seed, S["chunks"], a.task, S["disturb"], vision=getattr(a, "vision", False))
+
         if S["done"]: rows.append((S, ep)); print(f"seed {seed}: already finished ({Lm.tag(ep)})"); continue
         print(f"=== episode seed {seed} ===")
         if not S["chunks"]: S["messages"].append({"role": "user", "content": "Initial state: " + ep.text(a.level) + "\nGive your first chunk."})
@@ -254,7 +265,9 @@ if __name__ == "__main__":
     ap.add_argument("--mock", action="store_true"); ap.add_argument("--level", default="L2", choices=["L2", "L1"]); ap.add_argument("--episodes", type=int, default=3)
     ap.add_argument("--task", default="Lift", choices=["Lift", "Stack", "Door"]); ap.add_argument("--seed0", type=int, default=None); ap.add_argument("--cap", type=int, default=45); ap.add_argument("--temperature", type=float, default=0.3)
     ap.add_argument("--honest-scale", action="store_true", help="tell the model the true action scale (1 cm per unit step)"); ap.add_argument("--protocol", action="store_true", help="add the explicit approach/close/lift protocol")
+
     ap.add_argument("--selfcal", action="store_true", help="make the model estimate the scale itself from the observed motion (the nominal 5 cm figure stays wrong)")
+    ap.add_argument("--vision", action="store_true")
     ap.add_argument("--disturb", default="", help="SURPRISES the model is not told about, comma list: nudge (cube moved 3 cm at step 15), drop (cube slips out just after lifting), slick (friction x0.02, cube 20x heavier)"); ap.add_argument("--no-hints", action="store_true"); ap.add_argument("--max-chunks", type=int, default=0)
     ap.add_argument("--sweep", default="", help="comma list of conditions run in order on the SAME seeds, e.g. protocol,scale,protocol+scale,protocol+selfcal  (plain = no flags)")
     a = ap.parse_args(); load_env()
